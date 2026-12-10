@@ -298,6 +298,16 @@ jobs:
           name: librustdesk.so.${{ matrix.job.target }}
           path: ./target/${{ matrix.job.target }}/release/liblibrustdesk.so
 
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('flutter/android/**/*.gradle*', 'flutter/android/gradle/wrapper/gradle-wrapper.properties', 'flutter/pubspec.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
       - name: Build rustdesk
         shell: bash
         env:
@@ -308,6 +318,56 @@ jobs:
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
           # temporary use debug sign config
           sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+
+          # Route Maven Central requests through Google's mirror to avoid CI runner HTTP 429 rate limits
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/maven-mirror.gradle << 'EOF'
+          def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
+          def replaceMavenCentral = { repos, label ->
+              repos.all { repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def url = repo.url.toString()
+                      if (url.startsWith("https://repo.maven.apache.org/maven2") || url.startsWith("https://repo1.maven.org/maven2")) {
+                          println "[maven-mirror] ${label}: ${url} -> ${mirrorUrl}"
+                          repo.url = uri(mirrorUrl)
+                      }
+                  }
+              }
+          }
+          gradle.settingsEvaluated { settings ->
+              replaceMavenCentral(settings.pluginManagement.repositories, "pluginManagement")
+              try {
+                  replaceMavenCentral(settings.dependencyResolutionManagement.repositories, "dependencyResolutionManagement")
+              } catch (Exception ignored) {
+              }
+          }
+          allprojects {
+              buildscript {
+                  replaceMavenCentral(repositories, "buildscript:${project.name}")
+              }
+              replaceMavenCentral(repositories, "project:${project.name}")
+          }
+          EOF
+
+          run_flutter_build() {
+            local platform="$1"
+            local build_success=0
+            for attempt in 1 2 3; do
+              echo "Attempt $attempt of 3: flutter build apk --target-platform $platform ..."
+              if [ "$attempt" -eq 3 ] && [ -f ~/.gradle/init.d/maven-mirror.gradle ]; then
+                echo "Fallback: removing Maven mirror override for direct Maven Central attempt..."
+                rm -f ~/.gradle/init.d/maven-mirror.gradle
+              fi
+              if flutter build apk "--${{ matrix.job.reltype }}" --target-platform "$platform" --split-per-abi; then
+                build_success=1
+                break
+              fi
+              echo "Attempt $attempt failed. Waiting 15s before retry..."
+              sleep 15
+            done
+            [ "$build_success" -eq 1 ]
+          }
+
           case ${{ matrix.job.target }} in
             aarch64-linux-android)
               mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
@@ -315,7 +375,7 @@ jobs:
               cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
               # build flutter
               pushd flutter
-              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-arm64 --split-per-abi
+              run_flutter_build android-arm64
               mv build/app/outputs/flutter-apk/app-arm64-v8a-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
             armv7-linux-androideabi)
@@ -324,7 +384,7 @@ jobs:
               cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so
               # build flutter
               pushd flutter
-              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-arm --split-per-abi
+              run_flutter_build android-arm
               mv build/app/outputs/flutter-apk/app-armeabi-v7a-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
             x86_64-linux-android)
@@ -333,7 +393,7 @@ jobs:
               cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/x86_64/librustdesk.so
               # build flutter
               pushd flutter
-              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-x64 --split-per-abi
+              run_flutter_build android-x64
               mv build/app/outputs/flutter-apk/app-x86_64-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
             i686-linux-android)
@@ -342,7 +402,7 @@ jobs:
               cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/x86/librustdesk.so
               # build flutter
               pushd flutter
-              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-x86 --split-per-abi
+              run_flutter_build android-x86
               mv build/app/outputs/flutter-apk/app-x86-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
           esac
