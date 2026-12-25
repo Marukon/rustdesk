@@ -224,6 +224,36 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Patch client.rs to disable activate_os cursor jump
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          path = Path("src/client.rs")
+          src = path.read_text(encoding="utf-8")
+
+          p1 = r"(?s)(fn activate_os\(interface: &impl Interface, send_left_click: bool\) \{).*?(\n\})"
+          src, n1 = re.subn(
+              p1,
+              r"\1\n    let _ = (interface, send_left_click);\2",
+              src,
+          )
+          assert n1 == 1, f"Expected 1 activate_os match, got {n1}"
+
+          p2 = r"(?s)(pub\(crate\) fn activate_os_while\(.*?\) -> bool \{).*?(\n\})"
+          src, n2 = re.subn(
+              p2,
+              r"\1\n    let _ = (interface, send_left_click, allow);\n    true\2",
+              src,
+          )
+          assert n2 == 1, f"Expected 1 activate_os_while match, got {n2}"
+
+          path.write_text(src, encoding="utf-8")
+          print("Patched activate_os and activate_os_while successfully.")
+          EOF
+
       - name: Read Versions from flutter-build.yml
         shell: bash
         run: |
