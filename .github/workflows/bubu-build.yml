@@ -275,12 +275,56 @@ jobs:
           src = path.read_text(encoding="utf-8")
 
           p1 = re.compile(
-              r'(updateDisplayOrigin\(double x, double y, \{updateCursorPos = true\}\) \{.*?)'
-              r'\n\s*parent\.target\?\.inputModel\.moveMouse\(x, y\);',
+              r'updateDisplayOrigin\(double x, double y, \{updateCursorPos = true\}\) \{\s*'
+              r'_displayOriginX = x;\s*'
+              r'_displayOriginY = y;\s*'
+              r'if \(updateCursorPos\) \{\s*'
+              r'_x = x \+ 1;\s*'
+              r'_y = y \+ 1;\s*'
+              r'parent\.target\?\.inputModel\.moveMouse\(x, y\);\s*'
+              r'\}\s*'
+              r'parent\.target\?\.canvasModel\.resetOffset\(\);\s*'
+              r'notifyListeners\(\);\s*'
+              r'\}',
               re.S,
           )
-          src, n1 = p1.subn(r'\1', src, count=1)
+          rep1 = (
+              'updateDisplayOrigin(double x, double y, {updateCursorPos = true, double? width, double? height}) {\n'
+              '    _displayOriginX = x;\n'
+              '    _displayOriginY = y;\n'
+              '    if (updateCursorPos) {\n'
+              '      final rect = parent.target?.ffiModel.rect;\n'
+              '      final w = width ?? rect?.width ?? 0;\n'
+              '      final h = height ?? rect?.height ?? 0;\n'
+              '      if (w > 0 && h > 0) {\n'
+              '        _x = x + w / 2;\n'
+              '        _y = y + h / 2;\n'
+              '      } else {\n'
+              '        _x = x + 1;\n'
+              '        _y = y + 1;\n'
+              '      }\n'
+              '    }\n'
+              '    parent.target?.canvasModel.resetOffset();\n'
+              '    notifyListeners();\n'
+              '  }'
+          )
+          src, n1 = p1.subn(rep1, src, count=1)
           assert n1 == 1, f"Expected 1 updateDisplayOrigin match, got {n1}"
+
+          p_call = re.compile(
+              r'parent\.target\?\.cursorModel\.updateDisplayOrigin\(\s*'
+              r'newRect\.left, newRect\.top,\s*'
+              r'updateCursorPos: updateCursorPos\);'
+          )
+          src, nc = p_call.subn(
+              'parent.target?.cursorModel.updateDisplayOrigin(\n'
+              '            newRect.left, newRect.top,\n'
+              '            updateCursorPos: updateCursorPos,\n'
+              '            width: newRect.width, height: newRect.height);',
+              src,
+              count=1,
+          )
+          assert nc == 1, f"Expected 1 updateDisplayOrigin caller match, got {nc}"
 
           p2 = re.compile(
               r'(updateDisplayOriginWithCursor\(\s*double x, double y, double xCursor, double yCursor\) \{.*?)'
@@ -793,12 +837,56 @@ jobs:
           src = path.read_text(encoding="utf-8")
 
           p1 = re.compile(
-              r'(updateDisplayOrigin\(double x, double y, \{updateCursorPos = true\}\) \{.*?)'
-              r'\n\s*parent\.target\?\.inputModel\.moveMouse\(x, y\);',
+              r'updateDisplayOrigin\(double x, double y, \{updateCursorPos = true\}\) \{\s*'
+              r'_displayOriginX = x;\s*'
+              r'_displayOriginY = y;\s*'
+              r'if \(updateCursorPos\) \{\s*'
+              r'_x = x \+ 1;\s*'
+              r'_y = y \+ 1;\s*'
+              r'parent\.target\?\.inputModel\.moveMouse\(x, y\);\s*'
+              r'\}\s*'
+              r'parent\.target\?\.canvasModel\.resetOffset\(\);\s*'
+              r'notifyListeners\(\);\s*'
+              r'\}',
               re.S,
           )
-          src, n1 = p1.subn(r'\1', src, count=1)
+          rep1 = (
+              'updateDisplayOrigin(double x, double y, {updateCursorPos = true, double? width, double? height}) {\n'
+              '    _displayOriginX = x;\n'
+              '    _displayOriginY = y;\n'
+              '    if (updateCursorPos) {\n'
+              '      final rect = parent.target?.ffiModel.rect;\n'
+              '      final w = width ?? rect?.width ?? 0;\n'
+              '      final h = height ?? rect?.height ?? 0;\n'
+              '      if (w > 0 && h > 0) {\n'
+              '        _x = x + w / 2;\n'
+              '        _y = y + h / 2;\n'
+              '      } else {\n'
+              '        _x = x + 1;\n'
+              '        _y = y + 1;\n'
+              '      }\n'
+              '    }\n'
+              '    parent.target?.canvasModel.resetOffset();\n'
+              '    notifyListeners();\n'
+              '  }'
+          )
+          src, n1 = p1.subn(rep1, src, count=1)
           assert n1 == 1, f"Expected 1 updateDisplayOrigin match, got {n1}"
+
+          p_call = re.compile(
+              r'parent\.target\?\.cursorModel\.updateDisplayOrigin\(\s*'
+              r'newRect\.left, newRect\.top,\s*'
+              r'updateCursorPos: updateCursorPos\);'
+          )
+          src, nc = p_call.subn(
+              'parent.target?.cursorModel.updateDisplayOrigin(\n'
+              '            newRect.left, newRect.top,\n'
+              '            updateCursorPos: updateCursorPos,\n'
+              '            width: newRect.width, height: newRect.height);',
+              src,
+              count=1,
+          )
+          assert nc == 1, f"Expected 1 updateDisplayOrigin caller match, got {nc}"
 
           p2 = re.compile(
               r'(updateDisplayOriginWithCursor\(\s*double x, double y, double xCursor, double yCursor\) \{.*?)'
