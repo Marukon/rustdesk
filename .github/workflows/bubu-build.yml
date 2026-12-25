@@ -1,4 +1,4 @@
-name: Build my own RustDesk
+name: Build my own RustDesk Android
 
 on:
   push:
