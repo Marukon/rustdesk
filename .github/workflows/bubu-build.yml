@@ -458,6 +458,21 @@ jobs:
 
 
 
+      - name: Patch server/connection.rs to disable try_activate_screen mouse nudge
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          path = Path("src/server/connection.rs")
+          src = path.read_text(encoding="utf-8")
+          pat = re.compile(r'(?s)(fn try_activate_screen\(\) \{).*?(\n\})')
+          src, n = pat.subn(r'\1\2', src)
+          assert n == 1, f"Expected 1 try_activate_screen match, got {n}"
+          path.write_text(src, encoding="utf-8")
+          print("Patched try_activate_screen successfully.")
+          EOF
       - name: Restore bridge files
         uses: actions/download-artifact@master
         with:
@@ -831,6 +846,21 @@ jobs:
           print("Patched updateViewStyle refreshMousePos and CursorModel.reset successfully.")
           EOF
 
+      - name: Patch server/connection.rs to disable try_activate_screen mouse nudge
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          path = Path("src/server/connection.rs")
+          src = path.read_text(encoding="utf-8")
+          pat = re.compile(r'(?s)(fn try_activate_screen\(\) \{).*?(\n\})')
+          src, n = pat.subn(r'\1\2', src)
+          assert n == 1, f"Expected 1 try_activate_screen match, got {n}"
+          path.write_text(src, encoding="utf-8")
+          print("Patched try_activate_screen successfully.")
+          EOF
       - name: Restore bridge files
         uses: actions/download-artifact@v8
         with:
