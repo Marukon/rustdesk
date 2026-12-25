@@ -1,4 +1,4 @@
-name: Build my own RustDesk Android
+name: Build my own RustDesk (Android + Windows)
 
 on:
   push:
@@ -14,6 +14,14 @@ on:
         description: "Force build even if version did not increase"
         type: boolean
         default: false
+      build_android:
+        description: "Build Android APK"
+        type: boolean
+        default: true
+      build_windows:
+        description: "Build Windows x86_64 EXE"
+        type: boolean
+        default: true
 
 # NOTE: F-Droid builder script 'flutter/build_fdroid.sh' reads environment
 # variables from this workflow!
@@ -144,6 +152,8 @@ jobs:
     needs: [check-version]
     if: needs.check-version.outputs.should_build == 'true'
     uses: ./.github/workflows/bridge.yml
+    with:
+      only-default: true
 
 
 
@@ -153,7 +163,7 @@ jobs:
   # The fallback for the flutter version, we use Sciter for 32bit Windows.
   build-rustdesk-android:
     needs: [check-version, generate-bridge]
-    if: needs.check-version.outputs.should_build == 'true'
+    if: needs.check-version.outputs.should_build == 'true' && (github.event_name != 'workflow_dispatch' || github.event.inputs.build_android != 'false')
     name: build rustdesk android apk ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.os }}
     strategy:
@@ -654,6 +664,356 @@ jobs:
           rm "$apk_file"
         shell: bash
 
+  build-RustDeskTempTopMostWindow:
+    needs: [check-version]
+    if: needs.check-version.outputs.should_build == 'true' && (github.event_name != 'workflow_dispatch' || github.event.inputs.build_windows != 'false')
+    uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
+    with:
+      upload-artifact: true
+      target: windows-2022
+      configuration: Release
+      platform: x64
+      target_version: Windows10
+
+  build-windows-x86_64:
+    name: Build Windows x86_64 EXE
+    needs: [check-version, build-RustDeskTempTopMostWindow, generate-bridge]
+    if: needs.check-version.outputs.should_build == 'true' && (github.event_name != 'workflow_dispatch' || github.event.inputs.build_windows != 'false')
+    runs-on: windows-2022
+    steps:
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Sync versions from flutter-build.yml
+        shell: bash
+        run: |
+          FILE_PATH=".github/workflows/flutter-build.yml"
+          if [ -f "$FILE_PATH" ]; then
+            for VAR in VERSION SCITER_RUST_VERSION LLVM_VERSION FLUTTER_VERSION VCPKG_COMMIT_ID; do
+              VAL=$(grep -m1 "^  ${VAR}:" "$FILE_PATH" | sed -E 's/^[^:]+:[[:space:]]*"?([^"#]+)"?.*/\1/' | tr -d '\r' | xargs)
+              if [ -n "$VAL" ]; then
+                echo "${VAR}=${VAL}" >> "$GITHUB_ENV"
+                echo "Synced ${VAR}=${VAL}"
+              fi
+            done
+          fi
+
+      - name: Patch client.rs to disable activate_os cursor jump
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          path = Path("src/client.rs")
+          src = path.read_text(encoding="utf-8")
+
+          p1 = r"(?s)(fn activate_os\(interface: &impl Interface, send_left_click: bool\) \{).*?(\n\})"
+          src, n1 = re.subn(
+              p1,
+              r"\1\n    let _ = (interface, send_left_click);\2",
+              src,
+          )
+          assert n1 == 1, f"Expected 1 activate_os match, got {n1}"
+
+          p2 = r"(?s)(pub\(crate\) fn activate_os_while\(.*?\) -> bool \{).*?(\n\})"
+          src, n2 = re.subn(
+              p2,
+              r"\1\n    let _ = (interface, send_left_click, allow);\n    true\2",
+              src,
+          )
+          assert n2 == 1, f"Expected 1 activate_os_while match, got {n2}"
+
+          path.write_text(src, encoding="utf-8")
+          print("Patched activate_os and activate_os_while successfully.")
+          EOF
+
+      - name: Patch client to always hide CM window
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          ipc_path = Path("src/ipc.rs")
+          ipc_src = ipc_path.read_text(encoding="utf-8")
+          ipc_pattern = re.compile(
+              r'(else if name == "hide_cm" \{\s*value = ).*?(;\s*\})',
+              re.S,
+          )
+          ipc_new, n_ipc = ipc_pattern.subn(r'\1Some("true".to_owned())\2', ipc_src)
+          assert n_ipc == 1, f"Expected 1 hide_cm match in src/ipc.rs, got {n_ipc}"
+          ipc_path.write_text(ipc_new, encoding="utf-8")
+
+          main_path = Path("flutter/lib/main.dart")
+          main_src = main_path.read_text(encoding="utf-8")
+          main_pattern = re.compile(
+              r'final hide = await bind\.cmGetConfig\(name: "hide_cm"\) == \'true\';'
+          )
+          main_new, n_main = main_pattern.subn("final hide = true;", main_src)
+          assert n_main == 1, f"Expected 1 hide_cm match in flutter/lib/main.dart, got {n_main}"
+          main_path.write_text(main_new, encoding="utf-8")
+
+          print("Patched src/ipc.rs and flutter/lib/main.dart to always hide CM window.")
+          EOF
+
+      - name: Patch model.dart to disable display origin (0,0) cursor jump
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          path = Path("flutter/lib/models/model.dart")
+          src = path.read_text(encoding="utf-8")
+
+          p1 = re.compile(
+              r'(updateDisplayOrigin\(double x, double y, \{updateCursorPos = true\}\) \{.*?)'
+              r'\n\s*parent\.target\?\.inputModel\.moveMouse\(x, y\);',
+              re.S,
+          )
+          src, n1 = p1.subn(r'\1', src, count=1)
+          assert n1 == 1, f"Expected 1 updateDisplayOrigin match, got {n1}"
+
+          p2 = re.compile(
+              r'(updateDisplayOriginWithCursor\(\s*double x, double y, double xCursor, double yCursor\) \{.*?)'
+              r'\n\s*parent\.target\?\.inputModel\.moveMouse\(x, y\);',
+              re.S,
+          )
+          src, n2 = p2.subn(r'\1', src, count=1)
+          assert n2 == 1, f"Expected 1 updateDisplayOriginWithCursor match, got {n2}"
+
+          path.write_text(src, encoding="utf-8")
+          print("Patched updateDisplayOrigin and updateDisplayOriginWithCursor successfully.")
+          EOF
+
+      - name: Patch model.dart to disable remaining (0,0) cursor jumps
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          path = Path("flutter/lib/models/model.dart")
+          src = path.read_text(encoding="utf-8")
+
+          p3 = re.compile(
+              r'if \(!isMobile && refreshMousePos\) \{\s*parent\.target\?\.inputModel\.refreshMousePos\(\);\s*\}'
+          )
+          src, n3 = p3.subn(
+              'if (!isMobile && refreshMousePos && parent.target?.inputModel.lastMousePos != Offset.zero) {\n'
+              '      parent.target?.inputModel.refreshMousePos();\n'
+              '    }',
+              src,
+              count=1,
+          )
+          assert n3 == 1, f"Expected 1 updateViewStyle refreshMousePos match, got {n3}"
+
+          p4 = re.compile(
+              r'(reset\(\) \{\s*_x = _displayOriginX;\s*_y = _displayOriginY;)'
+              r'\s*parent\.target\?\.inputModel\.moveMouse\(_x, _y\);',
+              re.S,
+          )
+          src, n4 = p4.subn(r'\1', src, count=1)
+          assert n4 == 1, f"Expected 1 CursorModel.reset match, got {n4}"
+
+          path.write_text(src, encoding="utf-8")
+          print("Patched updateViewStyle refreshMousePos and CursorModel.reset successfully.")
+          EOF
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@v8
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Ensure unzip is available for Flutter
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null; then
+            choco install unzip --yes --no-progress
+            echo "C:/ProgramData/chocolatey/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+          cache: true
+
+      - name: Replace engine with rustdesk custom flutter engine
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          $targetDir = Join-Path $env:FLUTTER_ROOT "bin/cache/artifacts/engine/windows-x64-release"
+          New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+          Move-Item -Force windows-x64-release/* $targetDir
+
+      - name: Patch flutter
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          if [[ "3.24.5" == "${{ env.FLUTTER_VERSION }}" ]]; then
+            git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          fi
+
+      - name: Get Flutter packages (lockfile enforced)
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.SCITER_RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: "rustfmt"
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: rustdesk-win-x86_64
+          workspaces: |
+            . -> target
+            libs/portable -> target
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: x86_64-pc-windows-msvc
+
+      - name: Install vcpkg dependencies
+        shell: bash
+        env:
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        run: |
+          if ! $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r log; do
+              echo "$log:"
+              echo "======"
+              cat "$log"
+              echo "======"
+            done
+            exit 1
+          fi
+
+      - name: Save vcpkg binary cache
+        if: github.ref == 'refs/heads/master'
+        uses: ./.github/actions/vcpkg-cache-save
+        with:
+          name: x86_64-pc-windows-msvc
+
+      - name: Build rustdesk
+        run: |
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          mv ./flutter/build/windows/x64/runner/Release ./rustdesk
+
+          # Download usbmmidd_v2.zip
+          Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+          if ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ne '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51') { throw 'usbmmidd_v2.zip: SHA-256 mismatch' }
+          Expand-Archive usbmmidd_v2.zip -DestinationPath .
+          Remove-Item -Path usbmmidd_v2\Win32 -Recurse
+          Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat"
+          mv -Force .\usbmmidd_v2 ./rustdesk
+
+          # Download printer driver files
+          try {
+            $baseUrl = 'https://github.com/rustdesk/hbb_common/releases/download/driver'
+            $checksum_driver = 'c4cf4d3b48c4d9079b243edc43bb1db03b076282bc259c9f49883e9db20fa8b5'
+            $checksum_adapter = 'e90e5d52c8807b4c6293c78a52479338715e0bf396b1b34802777b8c452e6781'
+            Invoke-WebRequest -Uri "$baseUrl/rustdesk_printer_driver_v4-1.4.zip" -OutFile rustdesk_printer_driver_v4-1.4.zip
+            Invoke-WebRequest -Uri "$baseUrl/printer_driver_adapter.zip" -OutFile printer_driver_adapter.zip
+            if ((Get-FileHash -Path rustdesk_printer_driver_v4-1.4.zip -Algorithm SHA256).Hash -eq $checksum_driver -and
+                (Get-FileHash -Path printer_driver_adapter.zip -Algorithm SHA256).Hash -eq $checksum_adapter) {
+              Expand-Archive rustdesk_printer_driver_v4-1.4.zip -DestinationPath .
+              mkdir ./rustdesk/drivers
+              Move-Item -Force ".\rustdesk_printer_driver_v4-1.4" ./rustdesk/drivers/RustDeskPrinterDriver
+              Expand-Archive printer_driver_adapter.zip -DestinationPath .
+              Move-Item -Force ".\printer_driver_adapter.dll" ./rustdesk/printer_driver_adapter.dll
+            } else {
+              Write-Output "::error::printer driver SHA-256 mismatch"
+              exit 1
+            }
+          } catch {
+            Write-Host "Ignore the printer driver error."
+          }
+
+      - name: Copy Runner.res
+        continue-on-error: true
+        shell: bash
+        run: |
+          runner_res=$(find . -name "Runner.res" | head -n 1)
+          if [ -n "$runner_res" ]; then
+            cp "$runner_res" ./libs/portable/Runner.res
+          fi
+
+      - name: Download RustDeskTempTopMostWindow artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: topmostwindow-artifacts-x64
+          path: "./rustdesk"
+
+      - name: Build self-extracted executable
+        shell: bash
+        run: |
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip3 install --only-binary=:all: --require-hashes -r ../../.github/requirements/portable-pack.txt
+          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+          popd
+          short_sha="${GITHUB_SHA:0:7}"
+          out_exe="./SignOutput/rustdesk-${VERSION}-x86_64-${short_sha}.exe"
+          mkdir -p ./SignOutput
+          mv ./target/release/rustdesk-portable-packer.exe "$out_exe"
+          ls -lh "$out_exe"
+          echo "OUTPUT_EXE=$out_exe" >> "$GITHUB_ENV"
+
+      - name: Push to Telegram
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          exe_file="${OUTPUT_EXE}"
+          short_sha="${GITHUB_SHA:0:7}"
+          curl -fS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
+            -F chat_id="${TELEGRAM_CHAT_ID}" \
+            -F caption="RustDesk Windows x86_64 ${VERSION} (${short_sha}) - no cursor jump" \
+            -F document=@"$exe_file"
+
+  cleanup-artifacts:
+    needs: [check-version, build-rustdesk-android, build-windows-x86_64]
+    if: always() && needs.check-version.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
       - name: Clean up all artifacts
         continue-on-error: true
         uses: actions/github-script@v7
