@@ -284,6 +284,40 @@ jobs:
           print("Patched updateDisplayOrigin and updateDisplayOriginWithCursor successfully.")
           EOF
 
+      - name: Patch model.dart to disable remaining (0,0) cursor jumps
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          path = Path("flutter/lib/models/model.dart")
+          src = path.read_text(encoding="utf-8")
+
+          p3 = re.compile(
+              r'if \(!isMobile && refreshMousePos\) \{\s*parent\.target\?\.inputModel\.refreshMousePos\(\);\s*\}'
+          )
+          src, n3 = p3.subn(
+              'if (!isMobile && refreshMousePos && parent.target?.inputModel.lastMousePos != Offset.zero) {\n'
+              '      parent.target?.inputModel.refreshMousePos();\n'
+              '    }',
+              src,
+              count=1,
+          )
+          assert n3 == 1, f"Expected 1 updateViewStyle refreshMousePos match, got {n3}"
+
+          p4 = re.compile(
+              r'(reset\(\) \{\s*_x = _displayOriginX;\s*_y = _displayOriginY;)'
+              r'\s*parent\.target\?\.inputModel\.moveMouse\(_x, _y\);',
+              re.S,
+          )
+          src, n4 = p4.subn(r'\1', src, count=1)
+          assert n4 == 1, f"Expected 1 CursorModel.reset match, got {n4}"
+
+          path.write_text(src, encoding="utf-8")
+          print("Patched updateViewStyle refreshMousePos and CursorModel.reset successfully.")
+          EOF
+
       - name: Read Versions from flutter-build.yml
         shell: bash
         run: |
