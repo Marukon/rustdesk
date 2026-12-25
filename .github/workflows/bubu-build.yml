@@ -138,9 +138,9 @@ jobs:
             FILE_PATH=".github/workflows/bubu-build.yml"
           fi
           for VAR in VERSION NDK_VERSION VCPKG_COMMIT_ID ARMV7_VCPKG_COMMIT_ID ANDROID_FLUTTER_VERSION FLUTTER_VERSION RUST_VERSION CARGO_NDK_VERSION LLVM_VERSION SCITER_RUST_VERSION VCPKG_CMAKE_VERSION; do
-            VAL=$(grep -E "^\s*${VAR}:\s*" "$FILE_PATH" | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+            VAL=$(grep -E "^\s*${VAR}:\s*" "$FILE_PATH" | head -n1 | sed -nE 's/^[[:space:]]*[^:]+:[[:space:]]*"([^"]+)".*/\1/p' || true)
             if [ -n "$VAL" ]; then
-              echo "${VAR}=${VAL}" >> $GITHUB_ENV
+              echo "${VAR}=${VAL}" >> "$GITHUB_ENV"
               echo "Loaded ${VAR}=${VAL}"
             fi
           done
