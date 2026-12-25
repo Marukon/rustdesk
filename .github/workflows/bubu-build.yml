@@ -325,7 +325,15 @@ jobs:
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
           doNotCache: false
 
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: ${{ matrix.job.target }}
+
       - name: Install vcpkg dependencies
+        env:
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
         run: |
           case ${{ matrix.job.target }} in
             aarch64-linux-android)
@@ -371,6 +379,13 @@ jobs:
             exit 1
           fi
         shell: bash
+
+      - name: Save vcpkg binary cache
+        if: github.ref == 'refs/heads/master'
+        uses: ./.github/actions/vcpkg-cache-save
+        with:
+          name: ${{ matrix.job.target }}
+
       - name: Bubu Customizations
         run: |
           # 1. 替换服务器 IP、Key 和 API Server（保持原样）
@@ -599,7 +614,7 @@ jobs:
       - name: Push to Telegram
         run: |
           apk_file="${{ env.RENAMED_APK }}"
-          curl -F chat_id="${{ secrets.TELEGRAM_CHAT_ID }}" \
+          curl --connect-timeout 30 --retry 2 -fS -F chat_id="${{ secrets.TELEGRAM_CHAT_ID }}" \
                -F document=@"$apk_file" \
                "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendDocument" || true
           rm "$apk_file"
