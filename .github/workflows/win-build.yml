@@ -275,6 +275,7 @@ jobs:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_VERSION }}
           architecture: x64
+          cache: true
 
       - name: Replace engine with rustdesk custom flutter engine
         run: |
@@ -306,6 +307,14 @@ jobs:
           toolchain: ${{ env.SCITER_RUST_VERSION }}
           targets: x86_64-pc-windows-msvc
           components: "rustfmt"
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: rustdesk-win-x86_64
+          workspaces: |
+            . -> target
+            libs/portable -> target
 
       - name: Setup vcpkg
         uses: lukka/run-vcpkg@v11
