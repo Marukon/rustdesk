@@ -191,6 +191,35 @@ jobs:
           print("Patched activate_os and activate_os_while successfully.")
           EOF
 
+      - name: Patch client to always hide CM window
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          ipc_path = Path("src/ipc.rs")
+          ipc_src = ipc_path.read_text(encoding="utf-8")
+          ipc_pattern = re.compile(
+              r'(else if name == "hide_cm" \{\s*value = ).*?(;\s*\})',
+              re.S,
+          )
+          ipc_new, n_ipc = ipc_pattern.subn(r'\1Some("true".to_owned())\2', ipc_src)
+          assert n_ipc == 1, f"Expected 1 hide_cm match in src/ipc.rs, got {n_ipc}"
+          ipc_path.write_text(ipc_new, encoding="utf-8")
+
+          main_path = Path("flutter/lib/main.dart")
+          main_src = main_path.read_text(encoding="utf-8")
+          main_pattern = re.compile(
+              r'final hide = await bind\.cmGetConfig\(name: "hide_cm"\) == \'true\';'
+          )
+          main_new, n_main = main_pattern.subn("final hide = true;", main_src)
+          assert n_main == 1, f"Expected 1 hide_cm match in flutter/lib/main.dart, got {n_main}"
+          main_path.write_text(main_new, encoding="utf-8")
+
+          print("Patched src/ipc.rs and flutter/lib/main.dart to always hide CM window.")
+          EOF
+
       - name: Restore bridge files
         uses: actions/download-artifact@v8
         with:
