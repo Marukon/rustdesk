@@ -1,13 +1,6 @@
 name: Build my own RustDesk Windows
 
 on:
-  push:
-    branches:
-      - master
-      - main
-    paths:
-      - "Cargo.toml"
-      - ".github/workflows/flutter-build.yml"
   workflow_dispatch:
     inputs:
       force_build:
@@ -116,6 +109,8 @@ jobs:
     needs: [check-version]
     if: needs.check-version.outputs.should_build == 'true'
     uses: ./.github/workflows/bridge.yml
+    with:
+      only-default: true
 
   build-RustDeskTempTopMostWindow:
     needs: [check-version]
