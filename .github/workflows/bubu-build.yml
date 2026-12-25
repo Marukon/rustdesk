@@ -5,11 +5,15 @@ on:
     branches:
       - master
       - main
-    paths-ignore:
-      - ".github/**"
-      - "docs/**"
-      - "README.md"
+    paths:
+      - "Cargo.toml"
+      - ".github/workflows/flutter-build.yml"
   workflow_dispatch:
+    inputs:
+      force_build:
+        description: "Force build even if version did not increase"
+        type: boolean
+        default: false
 
 # NOTE: F-Droid builder script 'flutter/build_fdroid.sh' reads environment
 # variables from this workflow!
@@ -49,7 +53,96 @@ env:
   SIGN_BASE_URL: "${{ secrets.SIGN_BASE_URL }}-2"
 
 jobs:
+  check-version:
+    name: Check version bump
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Compare version before and after
+        id: check
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          FORCE_BUILD: ${{ github.event.inputs.force_build }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$FORCE_BUILD" = "true" ]; then
+            echo "force_build=true, proceeding with build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PREV_REF=""
+          if [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            if git fetch --depth=1 origin "$BEFORE_SHA" >/dev/null 2>&1; then
+              PREV_REF="$BEFORE_SHA"
+            fi
+          fi
+          if [ -z "$PREV_REF" ] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            PREV_REF="HEAD~1"
+          fi
+
+          python3 - "$PREV_REF" <<'EOF'
+          import os, re, subprocess, sys
+
+          prev_ref = sys.argv[1] if len(sys.argv) > 1 else ""
+
+          def read_file_at(ref, path):
+              try:
+                  return subprocess.check_output(
+                      ["git", "show", f"{ref}:{path}"],
+                      stderr=subprocess.DEVNULL,
+                      text=True,
+                      encoding="utf-8",
+                  )
+              except Exception:
+                  return ""
+
+          def extract_version(ref):
+              cargo = read_file_at(ref, "Cargo.toml")
+              m = re.search(r'(?m)^\[package\].*?^version\s*=\s*"([^"]+)"', cargo, re.S)
+              if m:
+                  return m.group(1).strip()
+              fb = read_file_at(ref, ".github/workflows/flutter-build.yml")
+              m = re.search(r'(?m)^\s{2}VERSION:\s*"?([^"#\s]+)"?', fb)
+              if m:
+                  return m.group(1).strip()
+              return ""
+
+          def parse_ver(v):
+              nums = re.findall(r'\d+', v)
+              return tuple(int(n) for n in nums) if nums else ()
+
+          curr = extract_version("HEAD")
+          prev = extract_version(prev_ref) if prev_ref else ""
+          curr_t = parse_ver(curr)
+          prev_t = parse_ver(prev)
+
+          print(f"Previous ref: {prev_ref or 'none'}, previous version: {prev or 'unknown'}")
+          print(f"Current version: {curr or 'unknown'}")
+
+          should_build = bool(curr_t and prev_t and curr_t > prev_t)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"should_build={'true' if should_build else 'false'}\n")
+              f.write(f"version={curr}\n")
+
+          if should_build:
+              print(f"Version bump detected: {prev} -> {curr}. Proceeding with build.")
+          else:
+              print(f"No version bump detected ({prev or 'unknown'} -> {curr or 'unknown'}). Stopping without build or Telegram notification.")
+          EOF
+
   generate-bridge:
+    needs: [check-version]
+    if: needs.check-version.outputs.should_build == 'true'
     uses: ./.github/workflows/bridge.yml
 
 
@@ -59,7 +152,8 @@ jobs:
 
   # The fallback for the flutter version, we use Sciter for 32bit Windows.
   build-rustdesk-android:
-    needs: [generate-bridge]
+    needs: [check-version, generate-bridge]
+    if: needs.check-version.outputs.should_build == 'true'
     name: build rustdesk android apk ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.os }}
     strategy:
