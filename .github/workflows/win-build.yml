@@ -220,6 +220,36 @@ jobs:
           print("Patched src/ipc.rs and flutter/lib/main.dart to always hide CM window.")
           EOF
 
+      - name: Patch model.dart to disable display origin (0,0) cursor jump
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          path = Path("flutter/lib/models/model.dart")
+          src = path.read_text(encoding="utf-8")
+
+          p1 = re.compile(
+              r'(updateDisplayOrigin\(double x, double y, \{updateCursorPos = true\}\) \{.*?)'
+              r'\n\s*parent\.target\?\.inputModel\.moveMouse\(x, y\);',
+              re.S,
+          )
+          src, n1 = p1.subn(r'\1', src, count=1)
+          assert n1 == 1, f"Expected 1 updateDisplayOrigin match, got {n1}"
+
+          p2 = re.compile(
+              r'(updateDisplayOriginWithCursor\(\s*double x, double y, double xCursor, double yCursor\) \{.*?)'
+              r'\n\s*parent\.target\?\.inputModel\.moveMouse\(x, y\);',
+              re.S,
+          )
+          src, n2 = p2.subn(r'\1', src, count=1)
+          assert n2 == 1, f"Expected 1 updateDisplayOriginWithCursor match, got {n2}"
+
+          path.write_text(src, encoding="utf-8")
+          print("Patched updateDisplayOrigin and updateDisplayOriginWithCursor successfully.")
+          EOF
+
       - name: Restore bridge files
         uses: actions/download-artifact@v8
         with:
