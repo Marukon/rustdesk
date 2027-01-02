@@ -80,10 +80,50 @@ fn open_pipe(path: &str) -> io::Result<ConnectionClient> {
     unsafe { ConnectionClient::from_raw_handle(file.into_raw_handle()) }
 }
 
-/// Authenticates a main/service pipe before exposing it for application data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServerAuthPolicy {
+    Service,
+    SessionUser,
+    Main,
+}
+
+impl ServerAuthPolicy {
+    fn for_postfix(postfix: &str) -> Self {
+        if config::is_service_ipc_postfix(postfix) {
+            Self::Service
+        } else if super::ipc_auth::is_windows_cm_or_whiteboard_ipc(postfix) {
+            Self::SessionUser
+        } else {
+            Self::Main
+        }
+    }
+}
+
+fn is_allowed_server_owner(
+    policy: ServerAuthPolicy,
+    owner_sid: &str,
+    current_user_sid: &str,
+    session_user_sid: Option<&str>,
+) -> bool {
+    if owner_sid == SYSTEM_SID {
+        return true;
+    }
+    match policy {
+        ServerAuthPolicy::Service => false,
+        ServerAuthPolicy::Main => owner_sid == current_user_sid,
+        ServerAuthPolicy::SessionUser => {
+            owner_sid == current_user_sid
+                || session_user_sid.is_some_and(|sid| owner_sid == sid)
+        }
+    }
+}
+
+/// Authenticates a main/service/CM/whiteboard pipe before exposing it for application data.
 /// All accepted pipes need a restricted DACL. Service pipes require SYSTEM
 /// ownership; main IPC also accepts same-user servers with a matching session
-/// and executable, and no lower elevation than the client.
+/// and executable, and no lower elevation than the client; CM/whiteboard pipes
+/// also allow servers owned by the target session user (spawned via `run_as_user`
+/// by a `SYSTEM` `--server`) while still requiring matching session and executable.
 /// The caller must enforce the timeout, including retries while all instances are busy.
 pub(super) async fn connect(path: &str, postfix: &str) -> ResultType<ConnectionClient> {
     let client = loop {
@@ -96,7 +136,7 @@ pub(super) async fn connect(path: &str, postfix: &str) -> ResultType<ConnectionC
         }
     };
     // The UI can own the main pipe while an installed service is unavailable.
-    if let Err(error) = ensure_server(&client, config::is_service_ipc_postfix(postfix)) {
+    if let Err(error) = ensure_server(&client, postfix) {
         hbb_common::throttled_log!(
             AUTH_LOG_INTERVAL,
             warn,
@@ -109,7 +149,8 @@ pub(super) async fn connect(path: &str, postfix: &str) -> ResultType<ConnectionC
     Ok(client)
 }
 
-fn ensure_server(client: &ConnectionClient, require_system: bool) -> ResultType<()> {
+fn ensure_server(client: &ConnectionClient, postfix: &str) -> ResultType<()> {
+    let policy = ServerAuthPolicy::for_postfix(postfix);
     let pipe = HANDLE(client.as_raw_handle());
     let mut pid = 0;
     unsafe { GetNamedPipeServerProcessId(pipe, &mut pid) }
@@ -117,23 +158,36 @@ fn ensure_server(client: &ConnectionClient, require_system: bool) -> ResultType<
     if pid == 0 {
         bail!("IPC server process is unavailable");
     }
-    if ensure_pipe_security(pipe, require_system)? {
+    let current_session = platform::get_current_process_session_id();
+    let current_user = platform::current_process_user_sid_string()?;
+    let system_server = ensure_pipe_security(pipe, policy, &current_user, current_session)?;
+    if system_server && policy != ServerAuthPolicy::SessionUser {
         return Ok(());
     }
     let mut session = 0;
     unsafe { GetNamedPipeServerSessionId(pipe, &mut session) }
         .context("Failed to resolve IPC server session")?;
-    if platform::get_current_process_session_id() != Some(session) {
+    if current_session != Some(session) {
         bail!("IPC server belongs to a different session");
     }
-    super::ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(Some(pid), "")?;
-    if platform::is_elevated(None)? && !platform::is_elevated(Some(pid))? {
+    super::ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(Some(pid), postfix)?;
+    // A SYSTEM `--server` legitimately spawns non-elevated `--cm`/`--whiteboard` in the active
+    // user session via `run_as_user`, and a SYSTEM server is never less privileged than a client.
+    let allow_lower_elevation =
+        system_server || (policy == ServerAuthPolicy::SessionUser && current_user == SYSTEM_SID);
+    if !allow_lower_elevation && platform::is_elevated(None)? && !platform::is_elevated(Some(pid))?
+    {
         bail!("IPC server is less privileged than the client");
     }
     Ok(())
 }
 
-fn ensure_pipe_security(pipe: HANDLE, require_system: bool) -> ResultType<bool> {
+fn ensure_pipe_security(
+    pipe: HANDLE,
+    policy: ServerAuthPolicy,
+    current_user_sid: &str,
+    current_session: Option<u32>,
+) -> ResultType<bool> {
     let mut owner = PSID::default();
     let mut dacl = std::ptr::null_mut();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
@@ -157,7 +211,20 @@ fn ensure_pipe_security(pipe: HANDLE, require_system: bool) -> ResultType<bool> 
     }
     let owner_string = sid_string(owner)?;
     let system = owner_string == SYSTEM_SID;
-    if !system && (require_system || owner_string != platform::current_process_user_sid_string()?) {
+    let session_user_sid = if policy == ServerAuthPolicy::SessionUser
+        && !system
+        && owner_string != current_user_sid
+    {
+        current_session.and_then(|session| platform::session_user_sid_string(session).ok())
+    } else {
+        None
+    };
+    if !is_allowed_server_owner(
+        policy,
+        &owner_string,
+        current_user_sid,
+        session_user_sid.as_deref(),
+    ) {
         bail!("IPC server is not owned by the expected identity");
     }
     // SYSTEM ownership alone is insufficient: a legacy DACL allows rogue extra instances.

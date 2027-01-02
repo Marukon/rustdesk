@@ -30,11 +30,18 @@ use windows::Win32::{Foundation::HANDLE, System::Pipes::GetNamedPipeClientProces
 
 #[cfg(windows)]
 #[inline]
+pub(crate) fn is_windows_cm_or_whiteboard_ipc(postfix: &str) -> bool {
+    postfix.starts_with(crate::POSTFIX_CM) || postfix.starts_with(crate::POSTFIX_WHITEBOARD)
+}
+
+#[cfg(windows)]
+#[inline]
 pub(crate) fn is_windows_main_or_service_ipc(postfix: &str) -> bool {
-    // The MCP pipes of `rustdesk --mcp` take the main pipe's protection.
+    // The MCP, CM, and whiteboard pipes take the main pipe's protection.
     postfix.is_empty()
         || hbb_common::config::is_service_ipc_postfix(postfix)
         || postfix.starts_with(crate::POSTFIX_MCP)
+        || is_windows_cm_or_whiteboard_ipc(postfix)
 }
 
 #[cfg(windows)]
@@ -948,6 +955,23 @@ mod tests {
         assert!(super::is_allowed_service_peer_uid(501, Some(501)));
         assert!(!super::is_allowed_service_peer_uid(502, Some(501)));
         assert!(!super::is_allowed_service_peer_uid(501, None));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_windows_main_or_service_ipc_classification() {
+        assert!(super::is_windows_main_or_service_ipc(""));
+        assert!(super::is_windows_main_or_service_ipc(crate::POSTFIX_SERVICE));
+        assert!(super::is_windows_main_or_service_ipc("_mcp1"));
+        assert!(super::is_windows_main_or_service_ipc("_cm"));
+        assert!(super::is_windows_main_or_service_ipc("_cm1"));
+        assert!(super::is_windows_main_or_service_ipc("_whiteboard"));
+        assert!(super::is_windows_main_or_service_ipc("_whiteboard2"));
+        assert!(super::is_windows_cm_or_whiteboard_ipc("_cm1"));
+        assert!(super::is_windows_cm_or_whiteboard_ipc("_whiteboard2"));
+        assert!(!super::is_windows_cm_or_whiteboard_ipc(""));
+        assert!(!super::is_windows_cm_or_whiteboard_ipc(crate::POSTFIX_SERVICE));
+        assert!(!super::is_windows_main_or_service_ipc("_portable_service"));
     }
 
     #[test]

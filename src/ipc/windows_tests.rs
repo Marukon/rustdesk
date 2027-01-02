@@ -135,3 +135,116 @@ async fn windows_ipc_allows_client_communication() {
     .await
     .expect("Windows IPC client communication test timed out");
 }
+
+#[test]
+fn windows_ipc_session_user_owner_policy() {
+    let system = super::SYSTEM_SID;
+    let user_a = "S-1-5-21-1000-1000-1000-1001";
+    let user_b = "S-1-5-21-1000-1000-1000-1002";
+
+    assert_eq!(
+        super::ServerAuthPolicy::for_postfix(crate::POSTFIX_SERVICE),
+        super::ServerAuthPolicy::Service
+    );
+    assert_eq!(
+        super::ServerAuthPolicy::for_postfix("_cm1"),
+        super::ServerAuthPolicy::SessionUser
+    );
+    assert_eq!(
+        super::ServerAuthPolicy::for_postfix("_whiteboard1"),
+        super::ServerAuthPolicy::SessionUser
+    );
+    assert_eq!(
+        super::ServerAuthPolicy::for_postfix(""),
+        super::ServerAuthPolicy::Main
+    );
+
+    // SYSTEM client connecting to a non-elevated active session user's CM/whiteboard server.
+    assert!(super::is_allowed_server_owner(
+        super::ServerAuthPolicy::SessionUser,
+        user_a,
+        system,
+        Some(user_a),
+    ));
+    // Same-user CM/whiteboard connection.
+    assert!(super::is_allowed_server_owner(
+        super::ServerAuthPolicy::SessionUser,
+        user_a,
+        user_a,
+        None,
+    ));
+    // SYSTEM-owned CM/whiteboard server is allowed.
+    assert!(super::is_allowed_server_owner(
+        super::ServerAuthPolicy::SessionUser,
+        system,
+        user_a,
+        Some(user_a),
+    ));
+    // Unrelated user is rejected even on SessionUser pipes.
+    assert!(!super::is_allowed_server_owner(
+        super::ServerAuthPolicy::SessionUser,
+        user_b,
+        system,
+        Some(user_a),
+    ));
+    // Service pipes still require SYSTEM even if session_user_sid matches.
+    assert!(!super::is_allowed_server_owner(
+        super::ServerAuthPolicy::Service,
+        user_a,
+        system,
+        Some(user_a),
+    ));
+    // Main pipes do not accept a different session user when client is SYSTEM.
+    assert!(!super::is_allowed_server_owner(
+        super::ServerAuthPolicy::Main,
+        user_a,
+        system,
+        Some(user_a),
+    ));
+}
+
+#[tokio::test]
+async fn windows_ipc_cm_and_whiteboard_hardening() {
+    timeout(TEST_TIMEOUT, async {
+        let postfixes = [crate::ipc::cm_postfix(), crate::ipc::whiteboard_postfix()];
+        let owner = crate::platform::windows::current_process_user_sid_string().unwrap();
+
+        for postfix in &postfixes {
+            // Untrusted processes cannot create extra instances on restricted CM/whiteboard pipes.
+            let (path, _incoming) = listener(super::listener_security_attributes().unwrap());
+            let extra = as_untrusted_client(|| ServerOptions::new().create(&path));
+            assert_eq!(
+                extra
+                    .expect_err("untrusted clients must not create CM/whiteboard pipe instances")
+                    .raw_os_error(),
+                Some(ERROR_ACCESS_DENIED.0 as i32),
+            );
+            assert!(
+                super::connect(&path, postfix).await.is_ok(),
+                "legitimate same-user server must be accepted for {postfix}"
+            );
+
+            // A rogue server with a permissive DACL must be rejected before receiving any frames.
+            let rogue_attrs =
+                SecurityAttributes::from_sddl(&format!("O:{owner}D:P(A;;GA;;;WD)")).unwrap();
+            let (rogue_path, mut rogue_incoming) = listener(rogue_attrs);
+            let error = super::connect(&rogue_path, postfix)
+                .await
+                .expect_err("rogue CM/whiteboard server must be rejected");
+            assert_eq!(
+                error.to_string(),
+                "IPC server grants untrusted users more than client access"
+            );
+            let mut server = rogue_incoming.next().await.unwrap().unwrap();
+            let mut received = [0u8; 1];
+            match server.read(&mut received).await {
+                Ok(length) => {
+                    assert_eq!(length, 0, "authentication must not send application data")
+                }
+                Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe),
+            }
+        }
+    })
+    .await
+    .expect("Windows CM/whiteboard IPC hardening test timed out");
+}

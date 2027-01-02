@@ -147,8 +147,9 @@ async fn start_whiteboard_() -> ResultType<()> {
         }
         sleep(1.).await;
     }
+    let postfix = ipc::whiteboard_postfix();
     let mut stream = None;
-    if let Ok(s) = ipc::connect(1000, "_whiteboard").await {
+    if let Ok(s) = ipc::connect(1000, &postfix).await {
         stream = Some(s);
     } else {
         #[allow(unused_mut)]
@@ -195,7 +196,7 @@ async fn start_whiteboard_() -> ResultType<()> {
         }
         for _ in 0..20 {
             sleep(0.3).await;
-            if let Ok(s) = ipc::connect(1000, "_whiteboard").await {
+            if let Ok(s) = ipc::connect(1000, &postfix).await {
                 stream = Some(s);
                 break;
             }

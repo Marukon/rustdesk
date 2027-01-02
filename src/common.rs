@@ -1040,6 +1040,8 @@ pub fn check_relay_uuid(uuid: &str) -> ResultType<()> {
 
 pub const POSTFIX_SERVICE: &'static str = "_service";
 pub const POSTFIX_MCP: &str = "_mcp";
+pub const POSTFIX_CM: &str = "_cm";
+pub const POSTFIX_WHITEBOARD: &str = "_whiteboard";
 
 #[inline]
 pub fn is_control_key(evt: &KeyEvent, key: &ControlKey) -> bool {

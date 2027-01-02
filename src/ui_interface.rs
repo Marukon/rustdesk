@@ -1543,7 +1543,8 @@ pub fn option_synced() -> bool {
 #[cfg(not(any(target_os = "ios")))]
 #[tokio::main(flavor = "current_thread")]
 pub(crate) async fn send_to_cm(data: &ipc::Data) {
-    if let Ok(mut c) = ipc::connect(1000, "_cm").await {
+    let postfix = ipc::cm_postfix();
+    if let Ok(mut c) = ipc::connect(1000, &postfix).await {
         c.send(data).await.ok();
     }
 }

@@ -283,7 +283,8 @@ impl Handler {
             };
         }
         if !is_sent {
-            let mut stream = rt.block_on(crate::ipc::connect(100, "_cm"))?;
+            let postfix = crate::ipc::cm_postfix();
+            let mut stream = rt.block_on(crate::ipc::connect(100, &postfix))?;
             rt.block_on(stream.send(&Data::ClipboardNonFile(None)))?;
             self.stream = Some(stream);
         }

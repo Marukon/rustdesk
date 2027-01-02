@@ -449,7 +449,8 @@ async fn set_privacy_mode_state(
     impl_key: String,
     ms_timeout: u64,
 ) -> ResultType<()> {
-    let mut c = connect(ms_timeout, "_cm").await?;
+    let postfix = crate::ipc::cm_postfix();
+    let mut c = connect(ms_timeout, &postfix).await?;
     c.send(&Data::PrivacyModeState((conn_id, state, impl_key)))
         .await
 }

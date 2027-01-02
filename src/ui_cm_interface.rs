@@ -276,7 +276,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
     }
 
     #[inline]
-    #[cfg(target_os = "windows")]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn is_authorized(&self, id: i32) -> bool {
         CLIENTS
             .read()
@@ -502,7 +502,6 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
         let mut file_timer = crate::rustdesk_interval(time::interval(MILLI5));
         let mut last_progress = Instant::now();
 
-        #[cfg(target_os = "windows")]
         let is_authorized = self.cm.is_authorized(self.conn_id);
 
         #[cfg(target_os = "windows")]
@@ -620,6 +619,19 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     self.blocks_in_flight = self.blocks_in_flight.saturating_sub(1);
                                 }
                                 Data::FS(mut fs) => {
+                                    if self.conn_id <= 0 || !is_authorized {
+                                        hbb_common::throttled_log!(
+                                            Duration::from_secs(5),
+                                            warn,
+                                            "Rejected unauthorized FS IPC request: conn_id={}, authorized={}",
+                                            self.conn_id,
+                                            is_authorized
+                                        );
+                                        if matches!(fs, ipc::FS::WriteBlock { .. }) {
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                     if let ipc::FS::ReadFile { pipelined, .. } = &fs {
                                         self.pipelined = *pipelined;
                                     }
@@ -690,6 +702,16 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 }
                                 #[cfg(target_os = "windows")]
                                 Data::ClipboardNonFile(_) => {
+                                    if self.conn_id <= 0 || !is_authorized {
+                                        hbb_common::throttled_log!(
+                                            Duration::from_secs(5),
+                                            warn,
+                                            "Rejected unauthorized ClipboardNonFile IPC request: conn_id={}, authorized={}",
+                                            self.conn_id,
+                                            is_authorized
+                                        );
+                                        continue;
+                                    }
                                     self.attaching = None;
                                     match crate::clipboard::check_clipboard_cm() {
                                         Ok(multi_clipoards) => {
@@ -900,7 +922,8 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
         ContextSend::enable(enabled);
         *lock = Some(enabled);
     }
-    match ipc::new_listener("_cm").await {
+    let postfix = ipc::cm_postfix();
+    match ipc::new_listener(&postfix).await {
         Ok(incoming) => {
             // The window closes then, which ends the process.
             return accept_sessions(incoming, cm).await;
@@ -918,6 +941,8 @@ async fn accept_sessions<T: InvokeUiCM>(
     mut incoming: parity_tokio_ipc::Incoming,
     cm: ConnectionManager<T>,
 ) {
+    #[cfg(windows)]
+    let postfix = ipc::cm_postfix();
     let (tx_stop, mut rx_stop) = mpsc::unbounded_channel::<StopRequest>();
     *STOP_IPC.lock().unwrap() = Some(tx_stop);
     let attaching = std::sync::Arc::new(());
@@ -926,9 +951,14 @@ async fn accept_sessions<T: InvokeUiCM>(
             biased;
             Some(result) = incoming.next() => match result {
                 Ok(stream) => {
+                    let stream = Connection::new(stream);
+                    #[cfg(windows)]
+                    if !ipc::authorize_windows_main_ipc_connection(&stream, &postfix) {
+                        continue;
+                    }
                     log::debug!("Got new connection");
                     tokio::spawn(IpcTaskRunner::<T>::ipc_task(
-                        Connection::new(stream),
+                        stream,
                         cm.clone(),
                         attaching.clone(),
                     ));
@@ -1996,12 +2026,13 @@ mod tests {
             .create_new(true)
             .open(&path)?
             .set_len(size)?;
+        peer.send(&test_login(101, true)).await?;
         peer.send(&Data::FS(ipc::FS::ReadFile {
             path: path.to_string_lossy().into_owned(),
             id: 1,
             file_num: 0,
             include_hidden: false,
-            conn_id: 0,
+            conn_id: 101,
             overwrite_detection: false,
             pipelined: true,
             skip_unreadable: false,
@@ -2178,12 +2209,13 @@ mod tests {
             ConnectionManager { ui_handler: NoUi },
             Default::default(),
         ));
+        peer.send(&test_login(102, true)).await?;
         peer.send(&Data::FS(ipc::FS::ReadFile {
             path: dir.to_string_lossy().into_owned(),
             id: 1,
             file_num: 0,
             include_hidden: false,
-            conn_id: 0,
+            conn_id: 102,
             overwrite_detection: false,
             pipelined: true,
             skip_unreadable: true,
@@ -2408,5 +2440,119 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         assert!(jobs.is_empty());
         assert_eq!(logged, [(1, "failed"), (2, "failed"), (3, "done")]);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn test_login(id: i32, authorized: bool) -> Data {
+        Data::Login {
+            id,
+            is_file_transfer: true,
+            is_view_camera: false,
+            is_terminal: false,
+            port_forward: "".to_owned(),
+            peer_id: "".to_owned(),
+            name: "".to_owned(),
+            avatar: "".to_owned(),
+            authorized,
+            keyboard: false,
+            clipboard: true,
+            audio: false,
+            file: true,
+            file_transfer_enabled: true,
+            restart: false,
+            recording: false,
+            block_input: false,
+            from_switch: false,
+            privacy_mode: false,
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn unauthorized_cm_connection_rejects_fs_and_clipboard_non_file() -> ResultType<()> {
+        use hbb_common::timeout;
+        use parity_tokio_ipc::{dummy_endpoint, Endpoint};
+
+        #[derive(Clone)]
+        struct NoUi;
+        impl InvokeUiCM for NoUi {
+            fn add_connection(&self, _: &Client) {}
+            fn remove_connection(&self, _: i32, _: bool) {}
+            fn new_message(&self, _: i32, _: String) {}
+            fn change_theme(&self, _: String) {}
+            fn change_language(&self) {}
+            fn show_elevation(&self, _: bool) {}
+            fn update_voice_call_state(&self, _: &Client) {}
+            fn file_transfer_log(&self, _: &str, _: &str) {}
+        }
+
+        let path = std::env::temp_dir().join(format!("rd_cm_auth_{}.txt", uuid::Uuid::new_v4()));
+        fs::write(&path, b"secret")?;
+
+        let endpoint = dummy_endpoint();
+        let mut listener = Endpoint::new(endpoint.clone()).incoming()?;
+        let mut peer = ipc::ConnectionTmpl::new(Endpoint::connect(&endpoint).await?);
+        let stream = Connection::new(listener.next().await.unwrap()?);
+        #[cfg(unix)]
+        fs::remove_file(endpoint)?;
+
+        let task = tokio::spawn(IpcTaskRunner::ipc_task(
+            stream,
+            ConnectionManager { ui_handler: NoUi },
+            Default::default(),
+        ));
+
+        let read_req = Data::FS(ipc::FS::ReadFile {
+            path: path.to_string_lossy().into_owned(),
+            id: 1,
+            file_num: 0,
+            include_hidden: false,
+            conn_id: 103,
+            overwrite_detection: false,
+            pipelined: true,
+            skip_unreadable: false,
+        });
+
+        // Before Data::Login (conn_id == 0), FS and ClipboardNonFile must be rejected.
+        peer.send(&read_req).await?;
+        assert!(peer.next_timeout2(150).await.is_none());
+        #[cfg(target_os = "windows")]
+        {
+            peer.send(&Data::ClipboardNonFile(None)).await?;
+            assert!(peer.next_timeout2(150).await.is_none());
+        }
+
+        // After unapproved Data::Login (conn_id > 0, authorized == false), still rejected.
+        peer.send(&test_login(103, false)).await?;
+        time::timeout(time::Duration::from_secs(5), async {
+            while !CLIENTS.read().unwrap().contains_key(&103) {
+                time::sleep(time::Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        peer.send(&read_req).await?;
+        assert!(peer.next_timeout2(150).await.is_none());
+        #[cfg(target_os = "windows")]
+        {
+            peer.send(&Data::ClipboardNonFile(None)).await?;
+            assert!(peer.next_timeout2(150).await.is_none());
+        }
+
+        // Once authorized, Data::FS is processed normally.
+        authorize(103);
+        assert!(matches!(
+            peer.next_timeout(5000).await?,
+            Some(Data::Authorize)
+        ));
+        peer.send(&read_req).await?;
+        assert!(matches!(
+            peer.next_timeout(5000).await?,
+            Some(Data::ReadJobInitResult { result: Ok(_), .. })
+        ));
+
+        peer.send(&Data::Close).await?;
+        timeout(5000, task).await??;
+        let _ = fs::remove_file(path);
+        Ok(())
     }
 }

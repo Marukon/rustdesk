@@ -46,7 +46,8 @@ pub fn run() {
 
 #[tokio::main(flavor = "current_thread")]
 pub(super) async fn start_ipc(mut rx_exit: UnboundedReceiver<()>) {
-    match new_listener("_whiteboard").await {
+    let postfix = crate::ipc::whiteboard_postfix();
+    match new_listener(&postfix).await {
         Ok(mut incoming) => loop {
             tokio::select! {
                 _ = rx_exit.recv() => {
@@ -56,8 +57,14 @@ pub(super) async fn start_ipc(mut rx_exit: UnboundedReceiver<()>) {
                 res = incoming.next() => match res {
                     Some(result) => match result {
                         Ok(stream) => {
+                            let stream = Connection::new(stream);
+                            #[cfg(windows)]
+                            if !crate::ipc::authorize_windows_main_ipc_connection(&stream, &postfix)
+                            {
+                                continue;
+                            }
                             log::debug!("Got new connection");
-                            tokio::spawn(handle_new_stream(Connection::new(stream)));
+                            tokio::spawn(handle_new_stream(stream));
                         }
                         Err(err) => {
                             log::error!("Couldn't get whiteboard client: {:?}", err);

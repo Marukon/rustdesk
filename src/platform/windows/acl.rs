@@ -185,6 +185,35 @@ pub fn set_path_permission(dir: &Path, access_mask: u32) -> ResultType<()> {
     Ok(())
 }
 
+fn token_user_sid_string(token: HANDLE, subject: &str) -> ResultType<String> {
+    let buffer = unsafe { read_token_user_buffer(token, subject)? };
+    let token_user: TOKEN_USER =
+        unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const TOKEN_USER) };
+    if token_user.User.Sid.0.is_null() {
+        bail!("Token SID is null");
+    }
+
+    let mut sid_string_ptr = PWSTR::null();
+    unsafe {
+        ConvertSidToStringSidW(token_user.User.Sid, &mut sid_string_ptr).map_err(|e| {
+            anyhow!(
+                "ConvertSidToStringSidW failed for {} token SID: {}",
+                subject,
+                e
+            )
+        })?;
+    }
+    if sid_string_ptr.is_null() {
+        bail!("ConvertSidToStringSidW returned null SID string pointer");
+    }
+    let _sid_string_guard = LocalAllocGuard(sid_string_ptr.0 as *mut std::ffi::c_void);
+    unsafe {
+        sid_string_ptr
+            .to_string()
+            .map_err(|e| anyhow!("Failed to decode SID string as UTF-16: {}", e))
+    }
+}
+
 /// Returns the current process user SID as a standard SID string
 /// (for example: `S-1-5-18`).
 ///
@@ -198,38 +227,29 @@ pub(crate) fn current_process_user_sid_string() -> ResultType<String> {
             OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
                 .map_err(|e| anyhow!("Failed to open current process token: {}", e))?;
         }
-
-        let buffer = unsafe { read_token_user_buffer(token, "current process")? };
-        let token_user: TOKEN_USER =
-            unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const TOKEN_USER) };
-        if token_user.User.Sid.0.is_null() {
-            bail!("Token SID is null");
-        }
-
-        let mut sid_string_ptr = PWSTR::null();
-        unsafe {
-            ConvertSidToStringSidW(token_user.User.Sid, &mut sid_string_ptr).map_err(|e| {
-                anyhow!(
-                    "ConvertSidToStringSidW failed for current process token SID: {}",
-                    e
-                )
-            })?;
-        }
-        if sid_string_ptr.is_null() {
-            bail!("ConvertSidToStringSidW returned null SID string pointer");
-        }
-        let _sid_string_guard = LocalAllocGuard(sid_string_ptr.0 as *mut std::ffi::c_void);
-        unsafe {
-            sid_string_ptr
-                .to_string()
-                .map_err(|e| anyhow!("Failed to decode SID string as UTF-16: {}", e))
-        }
+        token_user_sid_string(token, "current process")
     })();
 
     if !token.is_invalid() {
         unsafe {
             let _ = CloseHandle(token);
         }
+    }
+    result
+}
+
+/// Returns the interactive desktop user's SID string for `session_id`, matching
+/// the token used by `run_as_user` when launching `--cm` or `--whiteboard`.
+pub(crate) fn session_user_sid_string(session_id: u32) -> ResultType<String> {
+    let raw_token = super::get_user_token(session_id, true);
+    if raw_token.is_null() {
+        bail!("Failed to resolve user token for session {}", session_id);
+    }
+    let token = HANDLE(raw_token.cast());
+    let subject = format!("session {}", session_id);
+    let result = token_user_sid_string(token, &subject);
+    unsafe {
+        let _ = CloseHandle(token);
     }
     result
 }

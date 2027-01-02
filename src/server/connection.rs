@@ -6753,8 +6753,9 @@ async fn start_ipc(
         }
         sleep(1.).await;
     }
+    let cm_postfix = crate::ipc::cm_postfix();
     let mut stream = None;
-    if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
+    if let Ok(s) = crate::ipc::connect(1000, &cm_postfix).await {
         stream = Some(s);
     }
     if stream.is_none() {
@@ -6795,7 +6796,7 @@ async fn start_ipc(
         }
         for _ in 0..20 {
             sleep(0.3).await;
-            if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
+            if let Ok(s) = crate::ipc::connect(1000, &cm_postfix).await {
                 stream = Some(s);
                 break;
             }

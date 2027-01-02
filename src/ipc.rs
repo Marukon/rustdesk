@@ -60,11 +60,10 @@ use hbb_common::{
 };
 use base::config::keys::{self, OPTION_ALLOW_WEBSOCKET};
 #[cfg(windows)]
-pub(crate) use ipc_auth::authorize_windows_portable_service_ipc_connection;
-#[cfg(windows)]
-pub(crate) use ipc_auth::ensure_peer_executable_matches_current_by_pid_opt;
-#[cfg(windows)]
-pub(crate) use ipc_auth::log_rejected_windows_ipc_connection;
+pub(crate) use ipc_auth::{
+    authorize_windows_main_ipc_connection, authorize_windows_portable_service_ipc_connection,
+    ensure_peer_executable_matches_current_by_pid_opt, log_rejected_windows_ipc_connection,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ipc_auth::{
     active_uid, authorize_service_scoped_ipc_connection, authorize_unix_main_ipc_connection,
@@ -72,10 +71,7 @@ use ipc_auth::{
 #[cfg(target_os = "macos")]
 use ipc_auth::authorize_user_server_process;
 #[cfg(windows)]
-use ipc_auth::{
-    authorize_windows_main_ipc_connection, is_windows_main_or_service_ipc,
-    portable_service_listener_security_attributes,
-};
+use ipc_auth::{is_windows_main_or_service_ipc, portable_service_listener_security_attributes};
 #[cfg(target_os = "linux")]
 pub(crate) use ipc_auth::{
     ensure_peer_executable_matches_current_by_fd, is_allowed_service_peer_uid,
@@ -91,8 +87,10 @@ use ipc_fs::{
 // Gated with the module that uses it, so a `drm`-less build does not carry an unused import.
 #[cfg(all(target_os = "linux", feature = "drm"))]
 use ipc_fs::remove_ipc_entry_via_secure_parent_fd;
+#[cfg(not(windows))]
+use parity_tokio_ipc::SecurityAttributes;
 use parity_tokio_ipc::{
-    Connection as Conn, ConnectionClient as ConnClient, Endpoint, Incoming, SecurityAttributes,
+    Connection as Conn, ConnectionClient as ConnClient, Endpoint, Incoming,
 };
 use serde_derive::{Deserialize, Serialize};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -747,6 +745,26 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
     }
 }
 
+// Pipe names are global on Windows, so session-bound IPC channels include the session ID.
+#[inline]
+fn session_scoped_postfix(base: &str) -> String {
+    #[cfg(windows)]
+    if let Some(session) = crate::platform::windows::get_current_process_session_id() {
+        return format!("{base}{session}");
+    }
+    base.to_owned()
+}
+
+#[inline]
+pub(crate) fn cm_postfix() -> String {
+    session_scoped_postfix(crate::POSTFIX_CM)
+}
+
+#[inline]
+pub(crate) fn whiteboard_postfix() -> String {
+    session_scoped_postfix(crate::POSTFIX_WHITEBOARD)
+}
+
 pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
     let path = Config::ipc_path(postfix);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -766,10 +784,8 @@ pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
         {
             if postfix == "_portable_service" {
                 portable_service_listener_security_attributes()
-            } else if is_windows_main_or_service_ipc(postfix) {
-                ipc_windows::listener_security_attributes()
             } else {
-                Ok(SecurityAttributes::empty())
+                ipc_windows::listener_security_attributes()
             }
         }
         #[cfg(not(windows))]
@@ -782,8 +798,8 @@ pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
         Err(err) => {
             log::error!("Failed to set ipc{} security: {}", postfix, err);
             #[cfg(windows)]
-            if postfix == "_portable_service" || is_windows_main_or_service_ipc(postfix) {
-                // Protected endpoints must not start with default ACLs.
+            {
+                // Protected Windows named pipes must never fall back to default permissive ACLs.
                 return Err(err.into());
             }
         }
