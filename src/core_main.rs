@@ -777,14 +777,29 @@ fn import_config(path: &str) {
     }
 }
 
-/// invoke a new connection
-///
-/// [Note]
-/// this is for invoke new connection from dbus.
-/// If it returns [`None`], then the process will terminate, and flutter gui will not be started.
-/// If it returns [`Some`], then the process will continue, and flutter gui will be started.
-#[cfg(feature = "flutter")]
-fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<String>> {
+#[cfg(any(feature = "flutter", test))]
+fn encode_uri_path_id(id: &str) -> String {
+    let mut encoded = String::with_capacity(id.len());
+    for ch in id.chars() {
+        match ch {
+            '?' => encoded.push_str("%3F"),
+            '&' => encoded.push_str("%26"),
+            '#' => encoded.push_str("%23"),
+            '%' => encoded.push_str("%25"),
+            '/' => encoded.push_str("%2F"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded
+}
+
+#[cfg(any(feature = "flutter", test))]
+fn build_invoke_new_connection_uri<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut args = args.into_iter().map(Into::into);
     let mut authority = None;
     let mut id = None;
     let mut param_array = vec![];
@@ -792,7 +807,7 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
         match arg.as_str() {
             "--connect" | "--play" | "--file-transfer" | "--view-camera" | "--port-forward"
             | "--terminal" | "--terminal-admin" | "--rdp" => {
-                authority = Some((&arg.to_string()[2..]).to_owned());
+                authority = Some(arg[2..].to_owned());
                 id = args.next();
             }
             "--password" => {
@@ -801,7 +816,7 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
                 }
             }
             "--relay" => {
-                param_array.push(format!("relay=true"));
+                param_array.push("relay=true".to_owned());
             }
             "--request-approval" => {
                 param_array.push("request-approval=true".to_owned());
@@ -815,29 +830,39 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
             _ => {}
         }
     }
-    let mut uni_links = Default::default();
-    if let Some(authority) = authority {
-        if let Some(mut id) = id {
-            let app_name = crate::get_app_name();
-            let ext = format!(".{}", app_name.to_lowercase());
-            if id.ends_with(&ext) {
-                id = id.replace(&ext, "");
-            }
-            let params = param_array.join("&");
-            let params_flag = if params.is_empty() { "" } else { "?" };
-            uni_links = format!(
-                "{}{}/{}{}{}",
-                crate::get_uri_prefix(),
-                authority,
-                id,
-                params_flag,
-                params
-            );
-        }
+    let authority = authority?;
+    let mut id = id?;
+    let app_name = crate::get_app_name();
+    let ext = format!(".{}", app_name.to_lowercase());
+    if let Some(stripped) = id.strip_suffix(&ext) {
+        id = stripped.to_owned();
     }
-    if uni_links.is_empty() {
+    if !crate::common::is_valid_untrusted_peer_id(&id) {
+        log::warn!("Ignoring invalid connection id in CLI arguments");
         return None;
     }
+    let encoded_id = encode_uri_path_id(&id);
+    let params = param_array.join("&");
+    let params_flag = if params.is_empty() { "" } else { "?" };
+    Some(format!(
+        "{}{}/{}{}{}",
+        crate::get_uri_prefix(),
+        authority,
+        encoded_id,
+        params_flag,
+        params
+    ))
+}
+
+/// invoke a new connection
+///
+/// [Note]
+/// this is for invoke new connection from dbus.
+/// If it returns [`None`], then the process will terminate, and flutter gui will not be started.
+/// If it returns [`Some`], then the process will continue, and flutter gui will be started.
+#[cfg(feature = "flutter")]
+fn core_main_invoke_new_connection(args: std::env::Args) -> Option<Vec<String>> {
+    let uni_links = build_invoke_new_connection_uri(args)?;
 
     #[cfg(target_os = "linux")]
     return try_send_by_dbus(uni_links);
@@ -938,4 +963,64 @@ fn parse_silent_install_args(args: &[String]) -> (Option<bool>, bool) {
 fn is_quick_support_exe(exe: &str) -> bool {
     let exe = exe.to_lowercase();
     exe.contains("-qs-") || exe.contains("-qs.exe") || exe.contains("_qs.exe")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invoke_new_connection_uri_preserves_valid_ids_and_strips_extension() {
+        let prefix = crate::get_uri_prefix();
+        let ext = format!(".{}", crate::get_app_name().to_lowercase());
+
+        assert_eq!(
+            build_invoke_new_connection_uri(["rustdesk", "--connect", "123456789"]),
+            Some(format!("{prefix}connect/123456789"))
+        );
+        assert_eq!(
+            build_invoke_new_connection_uri([
+                "rustdesk",
+                "--connect",
+                "9123456234@public",
+                "--switch_uuid",
+                "01890a5d-ac96-774b-bcce-b302099a8057",
+            ]),
+            Some(format!(
+                "{prefix}connect/9123456234@public?switch_uuid=01890a5d-ac96-774b-bcce-b302099a8057"
+            ))
+        );
+        let with_ext = format!("123456789{ext}");
+        assert_eq!(
+            build_invoke_new_connection_uri(["rustdesk", "--file-transfer", with_ext.as_str()]),
+            Some(format!("{prefix}file-transfer/123456789"))
+        );
+    }
+
+    #[test]
+    fn invoke_new_connection_uri_rejects_invalid_ids_and_encodes_delimiters() {
+        let prefix = crate::get_uri_prefix();
+        let ext = format!(".{}", crate::get_app_name().to_lowercase());
+
+        for invalid in [
+            "",
+            ext.as_str(),
+            "123456789?relay=true&password=secret",
+            "123456789/extra",
+            "123 456",
+            "123\n456",
+        ] {
+            assert_eq!(
+                build_invoke_new_connection_uri(["rustdesk", "--connect", invalid]),
+                None,
+                "expected invalid id {invalid:?} to return None"
+            );
+        }
+
+        assert_eq!(
+            build_invoke_new_connection_uri(["rustdesk", "--connect", "123&relay=true#frag%20"]),
+            Some(format!("{prefix}connect/123%26relay=true%23frag%2520"))
+        );
+        assert_eq!(encode_uri_path_id("a?b&c#d%e/f"), "a%3Fb%26c%23d%25e%2Ff");
+    }
 }

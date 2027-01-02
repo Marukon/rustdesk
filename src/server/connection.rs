@@ -4210,7 +4210,17 @@ impl Connection<'_> {
                     #[cfg(feature = "flutter")]
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     Some(misc::Union::SwitchSidesRequest(s)) => {
-                        if let Ok(uuid) = uuid::Uuid::from_slice(&s.uuid.to_vec()[..]) {
+                        if let Err(reason) = validate_switch_sides_request(
+                            self.peer_keyboard_enabled(),
+                            &self.lr.my_id,
+                        ) {
+                            hbb_common::throttled_log!(
+                                Duration::from_secs(60),
+                                warn,
+                                "SwitchSidesRequest rejected: {}",
+                                reason
+                            );
+                        } else if let Ok(uuid) = uuid::Uuid::from_slice(&s.uuid.to_vec()[..]) {
                             if crate::server::insert_pending_switch_sides_uuid(
                                 self.lr.my_id.clone(),
                                 uuid.clone(),
@@ -6691,6 +6701,28 @@ impl Connection<'_> {
     }
 }
 
+#[cfg(any(
+    all(
+        feature = "flutter",
+        not(any(target_os = "android", target_os = "ios"))
+    ),
+    test
+))]
+fn validate_switch_sides_request(
+    peer_keyboard_enabled: bool,
+    peer_id: &str,
+) -> Result<(), &'static str> {
+    if !peer_keyboard_enabled {
+        return Err("peer keyboard is disabled");
+    }
+    if !crate::common::is_valid_untrusted_peer_id(peer_id)
+        || peer_id.chars().any(|ch| matches!(ch, '&' | '#' | '%'))
+    {
+        return Err("invalid peer id");
+    }
+    Ok(())
+}
+
 #[cfg(feature = "flutter")]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn insert_switch_sides_uuid(id: String, uuid: uuid::Uuid) {
@@ -7902,6 +7934,36 @@ mod test {
         assert!(!has_pending_switch_sides_uuid(&id, &uuid));
         assert!(!claim_pending_switch_sides_uuid(&id, &uuid));
         assert!(!insert_pending_switch_sides_uuid(id, uuid));
+    }
+
+    #[test]
+    fn switch_sides_request_requires_keyboard_and_valid_peer_id() {
+        for peer_id in ["123456789", "9123456234@public", "192.168.1.10:21118"] {
+            assert!(
+                validate_switch_sides_request(true, peer_id).is_ok(),
+                "expected valid switch-sides request for {peer_id:?}"
+            );
+            assert!(
+                validate_switch_sides_request(false, peer_id).is_err(),
+                "expected view-only switch-sides request to be rejected for {peer_id:?}"
+            );
+        }
+
+        for peer_id in [
+            "",
+            "123456789?relay=true",
+            "123456789&password=secret",
+            "123456789#fragment",
+            "123456789%3Frelay=true",
+            "123456789/extra",
+            "123 456",
+            "123\n456",
+        ] {
+            assert!(
+                validate_switch_sides_request(true, peer_id).is_err(),
+                "expected invalid peer id {peer_id:?} to be rejected"
+            );
+        }
     }
 
     #[test]
