@@ -23,6 +23,9 @@ on:
         type: boolean
         default: true
 
+permissions:
+  contents: read
+
 # NOTE: F-Droid builder script 'flutter/build_fdroid.sh' reads environment
 # variables from this workflow!
 #
@@ -54,11 +57,7 @@ env:
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836" # 2025.01.13, got "/opt/artifacts/vcpkg/vcpkg: No such file or directory" with latest version
   VERSION: "1.4.7"
   NDK_VERSION: "r28c"
-  #signing keys env variable checks
-  ANDROID_SIGNING_KEY: "${{ secrets.ANDROID_SIGNING_KEY }}"
-  MACOS_P12_BASE64: "${{ secrets.MACOS_P12_BASE64 }}"
   UPLOAD_ARTIFACT: "true"
-  SIGN_BASE_URL: "${{ secrets.SIGN_BASE_URL }}-2"
 
 jobs:
   check-version:
@@ -475,11 +474,43 @@ jobs:
           name: ${{ matrix.job.target }}
 
       - name: Bubu Customizations
+        env:
+          BUBU_SERVER_IP: ${{ secrets.BUBU_SERVER_IP }}
+          BUBU_SERVER_KEY: ${{ secrets.BUBU_SERVER_KEY }}
+          BUBU_API_SERVER: ${{ secrets.BUBU_API_SERVER }}
         run: |
           # 1. 替换服务器 IP、Key 和 API Server（保持原样）
-          sed -i "s|rs-ny.rustdesk.com|${{ secrets.BUBU_SERVER_IP }}|g" libs/hbb_common/src/config.rs || echo "Failed to set IP"
-          sed -i "s|OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=|${{ secrets.BUBU_SERVER_KEY }}|g" libs/hbb_common/src/config.rs || echo "Failed to set Key"
-          sed -i '/pub fn get_option(k: &str) -> String {/a \        if k == "api-server" && "${{ secrets.BUBU_API_SERVER }}" != "" { return "${{ secrets.BUBU_API_SERVER }}".to_owned(); }' libs/hbb_common/src/config.rs || echo "Failed to set API Server"
+          python3 - <<'EOF'
+          import os
+          from pathlib import Path
+
+          path = Path("libs/hbb_common/src/config.rs")
+          if path.exists():
+              src = path.read_text(encoding="utf-8")
+              server_ip = os.environ.get("BUBU_SERVER_IP", "")
+              server_key = os.environ.get("BUBU_SERVER_KEY", "")
+              api_server = os.environ.get("BUBU_API_SERVER", "")
+
+              if server_ip:
+                  src = src.replace("rs-ny.rustdesk.com", server_ip)
+              if server_key:
+                  src = src.replace("OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=", server_key)
+              if api_server:
+                  escaped_api = api_server.replace("\\", "\\\\").replace('"', '\\"')
+                  lines = src.splitlines(keepends=True)
+                  updated = []
+                  for line in lines:
+                      updated.append(line)
+                      if "pub fn get_option(k: &str) -> String {" in line:
+                          updated.append(
+                              f'        if k == "api-server" {{ return "{escaped_api}".to_owned(); }}\n'
+                          )
+                  src = "".join(updated)
+
+              path.write_text(src, encoding="utf-8")
+          else:
+              print("Failed to locate libs/hbb_common/src/config.rs")
+          EOF
           
           # 【修复】还原底层核心变量，严禁修改此处
           # 保持 libs/hbb_common/src/config.rs 中的 RwLock::new("RustDesk".to_owned()) 不变
@@ -684,15 +715,23 @@ jobs:
 
       # https://github.com/r0adkll/sign-android-release/issues/84#issuecomment-1889636075
       - name: Setup sign tool version variable
+        id: setup-sign-tool
         shell: bash
+        env:
+          ANDROID_SIGNING_KEY: ${{ secrets.ANDROID_SIGNING_KEY }}
         run: |
           BUILD_TOOL_VERSION=$(ls /usr/local/lib/android/sdk/build-tools/ | tail -n 1)
           echo "ANDROID_SIGN_TOOL_VERSION=$BUILD_TOOL_VERSION" >> $GITHUB_ENV
           echo Last build tool version is: $BUILD_TOOL_VERSION
+          if [ -n "$ANDROID_SIGNING_KEY" ]; then
+            echo "has_signing_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_signing_key=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: r0adkll/sign-android-release@v1
         name: Sign app APK
-        if: env.ANDROID_SIGNING_KEY != null
+        if: steps.setup-sign-tool.outputs.has_signing_key == 'true'
         id: sign-rustdesk
         with:
           releaseDirectory: ./signed-apk
@@ -715,11 +754,14 @@ jobs:
 
 
       - name: Push to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           apk_file="${{ env.RENAMED_APK }}"
-          curl --connect-timeout 30 --retry 2 -fS -F chat_id="${{ secrets.TELEGRAM_CHAT_ID }}" \
+          curl --connect-timeout 30 --retry 2 -s -S -f -F chat_id="${TELEGRAM_CHAT_ID}" \
                -F document=@"$apk_file" \
-               "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendDocument" || true
+               "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" > /dev/null || true
           rm "$apk_file"
         shell: bash
 
@@ -1122,15 +1164,17 @@ jobs:
         run: |
           exe_file="${OUTPUT_EXE}"
           short_sha="${GITHUB_SHA:0:7}"
-          curl -fS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
+          curl -s -S -f -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
             -F chat_id="${TELEGRAM_CHAT_ID}" \
             -F caption="RustDesk Windows x86_64 ${VERSION} (${short_sha}) - no cursor jump" \
-            -F document=@"$exe_file"
+            -F document=@"$exe_file" > /dev/null
 
   cleanup-artifacts:
     needs: [check-version, build-rustdesk-android, build-windows-x86_64]
     if: always() && needs.check-version.outputs.should_build == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
     steps:
       - name: Clean up all artifacts
         continue-on-error: true
